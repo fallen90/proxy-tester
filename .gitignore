@@ -1,0 +1,22 @@
+# Compiled binaries & build artifacts
+/proxy-tester
+/proxy-tester.exe
+/proxy-tester-*
+/dist/
+*.exe
+*.out
+*.test
+
+# Generated reports & proxy lists (never commit proxy lists or scan outputs)
+valid_proxies.txt
+proxies.txt
+*proxies*.txt
+data*.txt
+proxy_report.html
+proxy_report.json
+*report*.html
+*report*.json
+*.csv
+
+# OS / editor metadata
+.DS_Store

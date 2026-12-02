@@ -1,0 +1,225 @@
+name: Build, Test & Release
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Create Build
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Compute build metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            VERSION="1.0.${{ github.run_number }}"
+          else
+            VERSION="1.0.0-ci.${{ github.run_number }}"
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+
+      - name: Build multi-platform binaries
+        env:
+          CGO_ENABLED: "0"
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p dist/bin
+          LDFLAGS="-s -w -X main.version=${VERSION}"
+
+          # Native runner binary for test job
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/bin/proxy-tester-linux-amd64 ./cmd/proxy-tester
+
+          # Cross-platform release packages
+          targets=(
+            "linux amd64"
+            "linux arm64"
+            "darwin amd64"
+            "darwin arm64"
+            "windows amd64"
+          )
+
+          for t in "${targets[@]}"; do
+            read -r os arch <<< "$t"
+            ext=""
+            if [ "$os" = "windows" ]; then
+              ext=".exe"
+            fi
+            out="dist/stage/${os}-${arch}/proxy-tester${ext}"
+            mkdir -p "$(dirname "$out")"
+            GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="${LDFLAGS}" -o "$out" ./cmd/proxy-tester
+            cp README.md "$(dirname "$out")/"
+
+            pkg_base="proxy-tester_v${VERSION}_${os}_${arch}"
+            if [ "$os" = "windows" ]; then
+              (cd "dist/stage/${os}-${arch}" && zip -q "../../${pkg_base}.zip" "proxy-tester${ext}" README.md)
+            else
+              tar -C "dist/stage/${os}-${arch}" -czf "dist/${pkg_base}.tar.gz" "proxy-tester${ext}" README.md
+            fi
+          done
+
+          (cd dist && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -lh dist dist/bin
+
+      - name: Upload test binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: proxy-tester-linux-amd64
+          path: dist/bin/proxy-tester-linux-amd64
+          retention-days: 5
+
+      - name: Upload release bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundles
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
+          retention-days: 5
+
+  test:
+    name: Test Build
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify gofmt formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit & race tests
+        run: go test -v -count=1 -race ./...
+
+      - name: Download built binary
+        uses: actions/download-artifact@v4
+        with:
+          name: proxy-tester-linux-amd64
+          path: ./bin
+
+      - name: Smoke test built binary end-to-end
+        run: |
+          chmod +x ./bin/proxy-tester-linux-amd64
+          VER_OUT=$(./bin/proxy-tester-linux-amd64 --version)
+          echo "Binary version output: $VER_OUT"
+          echo "$VER_OUT" | grep -F "v${{ needs.build.outputs.version }}"
+          ./bin/proxy-tester-linux-amd64 --help >/dev/null 2>&1
+
+          ./bin/proxy-tester-linux-amd64 judge --listen 127.0.0.1:18080 >/tmp/judge.log 2>&1 &
+          JUDGE_PID=$!
+          trap 'kill $JUDGE_PID ${PROXY_PID:-} 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/azenv.php >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          python3 - <<'PY' &
+          import http.server, urllib.request, time
+          class H(http.server.BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              def do_GET(self):
+                  with urllib.request.urlopen(self.path, timeout=3) as r:
+                      body = r.read()
+                      self.send_response(r.status)
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+              def do_CONNECT(self):
+                  self.close_connection = True
+                  self.send_error(405)
+              def log_message(self, *args):
+                  pass
+          http.server.ThreadingHTTPServer(("127.0.0.1", 18081), H).serve_forever()
+          PY
+          PROXY_PID=$!
+          for _ in $(seq 1 30); do
+            if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', 18081), 0.2); s.close()" 2>/dev/null; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          TMP_DIR=$(mktemp -d)
+          echo "http://127.0.0.1:18081" > "$TMP_DIR/in.txt"
+          ./bin/proxy-tester-linux-amd64 "$TMP_DIR/in.txt" \
+            -o "$TMP_DIR/out.txt" \
+            --html "$TMP_DIR/report.html" \
+            --json "$TMP_DIR/report.json" \
+            --judge http://127.0.0.1:18080/azenv.php \
+            --no-geoip \
+            -t 2s
+
+          grep -Fx "http://127.0.0.1:18081" "$TMP_DIR/out.txt"
+          test -s "$TMP_DIR/report.html"
+          test -s "$TMP_DIR/report.json"
+
+  release:
+    name: Release Build
+    needs: [build, test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download release bundles
+        uses: actions/download-artifact@v4
+        with:
+          name: release-bundles
+          path: dist
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: |
+          ls -lh dist
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "proxy-tester ${TAG}" \
+              --generate-notes
+          fi
